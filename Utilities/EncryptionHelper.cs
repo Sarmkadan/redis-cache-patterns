@@ -31,12 +31,28 @@ public static class EncryptionHelper
     /// <summary>
     /// Verifies string against SHA256 hash
     /// </summary>
+    /// <param name="hash">Expected SHA256 digest as hexadecimal text (either letter case).</param>
+    /// <returns>
+    /// <c>false</c> when <paramref name="hash"/> is not valid hexadecimal or does not
+    /// decode to 32 bytes; otherwise a constant-time comparison of the digests.
+    /// </returns>
     public static bool VerifyHash(string input, string hash)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(hash);
-        var hashOfInput = HashSha256(input);
-        return hashOfInput.Equals(hash, StringComparison.OrdinalIgnoreCase);
+
+        byte[] expected;
+        try
+        {
+            expected = Convert.FromHexString(hash);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var actual = SHA256.HashData(Encoding.UTF8.GetBytes(input));
+        return CryptographicOperations.FixedTimeEquals(actual, expected);
     }
 
     /// <summary>
@@ -71,15 +87,7 @@ public static class EncryptionHelper
     public static string GenerateRandomString(int length = 32)
     {
         const string validChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        var bytes = GenerateRandomBytes(length);
-        var result = new StringBuilder(length);
-
-        foreach (var b in bytes)
-        {
-            result.Append(validChars[b % validChars.Length]);
-        }
-
-        return result.ToString();
+        return new string(RandomNumberGenerator.GetItems(validChars.AsSpan(), length));
     }
 
     /// <summary>
