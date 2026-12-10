@@ -247,6 +247,106 @@ public class IdempotencyHelperTests
     }
 
     /// <summary>
+    /// Verifies that 20 concurrent callers with the same key run the operation exactly once.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteIdempotentlyAsync_WithParallelCallersSameKey_RunsOperationOnce()
+    {
+        var helper = new IdempotencyHelper();
+        var calls = 0;
+
+        async Task<int> Operation()
+        {
+            Interlocked.Increment(ref calls);
+            await Task.Delay(50);
+            return 42;
+        }
+
+        var results = await Task.WhenAll(
+            Enumerable.Range(0, 20).Select(_ => helper.ExecuteIdempotentlyAsync("parallel-key", Operation)));
+
+        calls.Should().Be(1);
+        results.Should().OnlyContain(r => r == 42);
+    }
+
+    /// <summary>
+    /// Verifies that a null result is stored and returned without running the operation again.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteIdempotentlyAsync_WhenResultIsNull_DoesNotRecompute()
+    {
+        var helper = new IdempotencyHelper();
+        var calls = 0;
+
+        Task<string?> Operation()
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult<string?>(null);
+        }
+
+        var first = await helper.ExecuteIdempotentlyAsync("null-key", Operation);
+        var second = await helper.ExecuteIdempotentlyAsync("null-key", Operation);
+
+        first.Should().BeNull();
+        second.Should().BeNull();
+        calls.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Verifies that a failed operation is not recorded, so the next call with the same key retries it.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteIdempotentlyAsync_WhenOperationFails_AllowsRetry()
+    {
+        var helper = new IdempotencyHelper();
+        var calls = 0;
+
+        async Task<int> Operation()
+        {
+            var attempt = Interlocked.Increment(ref calls);
+            await Task.Yield();
+            if (attempt == 1)
+            {
+                throw new InvalidOperationException("transient failure");
+            }
+            return 7;
+        }
+
+        Func<Task> failing = () => helper.ExecuteIdempotentlyAsync("retry-key", Operation);
+        await failing.Should().ThrowAsync<InvalidOperationException>();
+
+        var result = await helper.ExecuteIdempotentlyAsync("retry-key", Operation);
+
+        result.Should().Be(7);
+        calls.Should().Be(2);
+        helper.IsProcessed("retry-key").Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that an expired record causes the operation to be recomputed.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteIdempotentlyAsync_WithExpiredRecord_RecomputesResult()
+    {
+        var helper = new IdempotencyHelper(TimeSpan.FromMilliseconds(100));
+        var calls = 0;
+
+        Task<int> Operation()
+        {
+            calls++;
+            return Task.FromResult(calls);
+        }
+
+        var first = await helper.ExecuteIdempotentlyAsync("expiring-key", Operation);
+        System.Threading.Thread.Sleep(150);
+        var second = await helper.ExecuteIdempotentlyAsync("expiring-key", Operation);
+
+        first.Should().Be(1);
+        second.Should().Be(2);
+        calls.Should().Be(2);
+    }
+
+    /// <summary>
     /// A test object used for testing complex object storage and retrieval.
     /// </summary>
     private class TestObject

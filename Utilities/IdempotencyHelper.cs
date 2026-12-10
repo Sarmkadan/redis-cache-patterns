@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 
 namespace RedisCachePatterns.Utilities;
 
@@ -15,6 +16,7 @@ namespace RedisCachePatterns.Utilities;
 public class IdempotencyHelper
 {
     private readonly ConcurrentDictionary<string, IdempotencyRecord> _records = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<object?>>> _inFlight = new();
     private readonly TimeSpan _recordRetention;
 
     public IdempotencyHelper(TimeSpan? recordRetention = null)
@@ -61,24 +63,33 @@ public class IdempotencyHelper
     }
 
     /// <summary>
-    /// Executes operation idempotently - returns cached result if key was already processed
+    /// Executes operation idempotently - returns cached result if key was already processed.
+    /// Concurrent callers with the same key share one execution; a faulted execution is not
+    /// recorded, so a later call with the same key runs the operation again.
     /// </summary>
     public async Task<T> ExecuteIdempotentlyAsync<T>(
         string idempotencyKey,
         Func<Task<T>> operation)
     {
-        if (IsProcessed(idempotencyKey))
+        if (TryGetLiveRecord(idempotencyKey, out var recorded))
         {
-            var cached = GetResult<T>(idempotencyKey);
-            if (cached != null)
-            {
-                return cached;
-            }
+            return (T)recorded.Result!;
         }
 
-        var result = await operation();
-        MarkAsProcessed(idempotencyKey, result);
-        return result;
+        var execution = _inFlight.GetOrAdd(
+            idempotencyKey,
+            _ => new Lazy<Task<object?>>(() => ExecuteOnceAsync(idempotencyKey, operation)));
+
+        try
+        {
+            return (T)(await execution.Value)!;
+        }
+        finally
+        {
+            // Remove only this execution's slot, so a newer execution for the same key is not dropped.
+            ((ICollection<KeyValuePair<string, Lazy<Task<object?>>>>)_inFlight).Remove(
+                new KeyValuePair<string, Lazy<Task<object?>>>(idempotencyKey, execution));
+        }
     }
 
     /// <summary>
@@ -97,6 +108,35 @@ public class IdempotencyHelper
         }
 
         return expiredKeys.Count;
+    }
+
+    private async Task<object?> ExecuteOnceAsync<T>(
+        string idempotencyKey,
+        Func<Task<T>> operation)
+    {
+        // Re-check under the in-flight slot: a previous execution may have completed
+        // between the fast-path check and this caller registering its slot.
+        if (TryGetLiveRecord(idempotencyKey, out var recorded))
+        {
+            return recorded.Result;
+        }
+
+        var result = await operation();
+        MarkAsProcessed(idempotencyKey, result);
+        return result;
+    }
+
+    private bool TryGetLiveRecord(
+        string idempotencyKey,
+        [NotNullWhen(true)] out IdempotencyRecord? record)
+    {
+        if (_records.TryGetValue(idempotencyKey, out record)
+            && (DateTime.UtcNow - record.ProcessedAt) < _recordRetention)
+        {
+            return true;
+        }
+        record = null;
+        return false;
     }
 
     private class IdempotencyRecord
