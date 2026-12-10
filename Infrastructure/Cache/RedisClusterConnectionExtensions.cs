@@ -4,6 +4,9 @@ using System.Threading.Tasks;
 using RedisCachePatterns.Domain;
 using StackExchange.Redis;
 
+// Lets the unit tests drive the mockable core of DeleteByPatternAsync with IRedisClusterConnection fakes.
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("redis-cache-patterns.Tests")]
+
 namespace RedisCachePatterns.Infrastructure.Cache;
 
 /// <summary>
@@ -109,6 +112,12 @@ public static class RedisClusterConnectionExtensions
     /// <param name="connection">The cluster connection.</param>
     /// <param name="pattern">The pattern to match keys against (e.g., "user:*").</param>
     /// <returns>The total number of keys deleted across all nodes.</returns>
+    /// <remarks>
+    /// Each master is scanned with a paged <c>SCAN</c> (asynchronously, never blocking a thread-pool
+    /// thread). Matched keys are deleted in batches of at most <see cref="KeyBatchSize"/> keys, and
+    /// each batch is sent as one <c>DEL</c> per hash slot so no command spans slots. The count only
+    /// includes keys actually removed, so keys returned twice by <c>SCAN</c> are not double counted.
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="connection"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="pattern"/> is <see langword="null"/>.</exception>
     public static async Task<long> DeleteByPatternAsync(this RedisClusterConnection connection, string pattern)
@@ -116,23 +125,57 @@ public static class RedisClusterConnectionExtensions
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(pattern);
 
-        var masters = await connection.GetMasterNodesAsync();
-        var tasks = masters.Select(async master =>
+        return await DeleteMatchingKeysAsync(connection, pattern);
+    }
+
+    /// <summary>Number of keys buffered before a delete batch is sent.</summary>
+    internal const int KeyBatchSize = 250;
+
+    /// <summary>Page size requested from each <c>SCAN</c> iteration.</summary>
+    private const int ScanPageSize = 250;
+
+    /// <summary>
+    /// Scans every master for <paramref name="pattern"/> and deletes the matches in bounded batches.
+    /// </summary>
+    internal static async Task<long> DeleteMatchingKeysAsync(IRedisClusterConnection cluster, string pattern)
+    {
+        long deleted = 0;
+
+        await cluster.ForEachMasterAsync(async server =>
         {
-            var server = connection.GetConnection().GetServer(master.EndPoint);
-            var keys = server.Keys(pattern: pattern).ToArray();
-            if (keys.Length == 0)
+            var batch = new List<string>(KeyBatchSize);
+            await foreach (var key in server.KeysAsync(pattern: pattern, pageSize: ScanPageSize))
             {
-                return 0L;
+                batch.Add(key.ToString());
+                if (batch.Count == KeyBatchSize)
+                {
+                    var count = await DeleteBatchAsync(cluster, batch);
+                    Interlocked.Add(ref deleted, count);
+                    batch.Clear();
+                }
             }
 
-            var db = connection.GetDatabase();
-            var redisKeys = keys.Select(k => (RedisKey)k).ToArray();
-            return await db.KeyDeleteAsync(redisKeys);
+            if (batch.Count > 0)
+            {
+                var count = await DeleteBatchAsync(cluster, batch);
+                Interlocked.Add(ref deleted, count);
+            }
         });
 
-        var results = await Task.WhenAll(tasks);
-        return results.Sum();
+        return Interlocked.Read(ref deleted);
+    }
+
+    /// <summary>
+    /// Deletes one batch of keys as one <c>DEL</c> per hash slot, sent concurrently.
+    /// </summary>
+    private static async Task<long> DeleteBatchAsync(IRedisClusterConnection cluster, IReadOnlyList<string> keys)
+    {
+        var db = cluster.GetDatabase();
+        var deletes = ClusterSlotGrouping.GroupKeysBySlot(cluster, keys)
+            .Select(group => db.KeyDeleteAsync(group.Select(k => (RedisKey)k).ToArray()));
+
+        var counts = await Task.WhenAll(deletes);
+        return counts.Sum();
     }
 
     /// <summary>

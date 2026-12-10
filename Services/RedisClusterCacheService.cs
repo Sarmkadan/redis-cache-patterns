@@ -466,9 +466,7 @@ throw new CacheException("Cluster batch get operation failed", ex);
 /// same group.
 /// </summary>
 private IGrouping<int, string>[] GroupKeysBySlot(IEnumerable<string> keys) =>
-    keys.Distinct(StringComparer.Ordinal)
-        .GroupBy(_cluster.GetSlotForKey)
-        .ToArray();
+    ClusterSlotGrouping.GroupKeysBySlot(_cluster, keys);
 
 // ── Distributed Locks
 
