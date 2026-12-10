@@ -168,6 +168,39 @@ public class RedisClusterCacheServiceTests
 
     #endregion
 
+    #region GetKeysByPatternAsync Tests
+
+    /// <summary>
+    /// Verifies that a key reported by two masters during slot migration is returned only once.
+    /// </summary>
+    [Fact]
+    public async Task GetKeysByPatternAsync_WhenMastersReturnOverlappingKeys_ReturnsEachKeyOnce()
+    {
+        // Arrange
+        var serverA = new Mock<IServer>();
+        var serverB = new Mock<IServer>();
+        serverA.Setup(s => s.KeysAsync(
+                It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(),
+                It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Returns(ToAsync(new RedisKey[] { "product:a", "product:b" }));
+        serverB.Setup(s => s.KeysAsync(
+                It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(),
+                It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Returns(ToAsync(new RedisKey[] { "product:b", "product:c" }));
+
+        _mockCluster.Setup(c => c.ForEachMasterAsync(It.IsAny<Func<IServer, Task>>()))
+            .Returns((Func<IServer, Task> action) => Task.WhenAll(action(serverA.Object), action(serverB.Object)));
+
+        // Act
+        var result = (await _sut.GetKeysByPatternAsync("product:*")).ToArray();
+
+        // Assert
+        result.Should().HaveCount(3);
+        result.Should().BeEquivalentTo(new[] { "product:a", "product:b", "product:c" });
+    }
+
+    #endregion
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// <summary>

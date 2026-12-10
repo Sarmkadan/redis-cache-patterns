@@ -370,16 +370,16 @@ public sealed class RedisClusterCacheService : ICacheService
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Concurrently scans every master node with a <c>SCAN</c> cursor. Results are aggregated
-    /// into a de-duplicated collection. Keys that exist on a node but are returned multiple
-    /// times (due to migration) are naturally deduplicated by the <see cref="ConcurrentBag{T}"/>
-    /// caller conversion.
+    /// Concurrently scans every master node (replicas are skipped) with a <c>SCAN</c> cursor.
+    /// A key can be reported by more than one master while its slot is migrating, so results
+    /// are collected into a <see cref="ConcurrentDictionary{TKey, TValue}"/> keyed by key name;
+    /// each matching key appears exactly once in the returned collection, in no particular order.
     /// </remarks>
     public async Task<IEnumerable<string>> GetKeysByPatternAsync(string pattern)
     {
         CacheKeyValidation.ValidatePattern(pattern);
 
-        var bag = new ConcurrentBag<string>();
+        var uniqueKeys = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
         await _cluster.ForEachMasterAsync(async server =>
         {
@@ -387,11 +387,11 @@ public sealed class RedisClusterCacheService : ICacheService
                                pattern: pattern,
                                pageSize: _clusterConfig.SlotScanPageSize))
             {
-                bag.Add(key.ToString());
+                uniqueKeys.TryAdd(key.ToString(), 0);
             }
         });
 
-        return bag;
+        return uniqueKeys.Keys;
     }
 
 /// <summary>
