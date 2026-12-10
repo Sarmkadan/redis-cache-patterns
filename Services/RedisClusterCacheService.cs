@@ -328,16 +328,16 @@ public sealed class RedisClusterCacheService : ICacheService
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Fans the <c>SCAN</c> cursor out to every master node concurrently, then issues a
-    /// single batched <c>DEL</c> per shard for matched keys.
+    /// Fans the <c>SCAN</c> cursor out to every master node concurrently, then issues one
+    /// batched <c>DEL</c> per hash slot for the matched keys, sent concurrently. Keys are
+    /// grouped by slot because Redis Cluster rejects multi-key commands whose keys span
+    /// slots with <c>CROSSSLOT</c>.
     /// </remarks>
     public async Task RemoveByPatternAsync(string pattern)
     {
         CacheKeyValidation.ValidatePattern(pattern);
 
-        var keys = (await GetKeysByPatternAsync(pattern))
-            .Select(k => (RedisKey)k)
-            .ToArray();
+        var keys = (await GetKeysByPatternAsync(pattern)).ToArray();
 
         if (keys.Length == 0)
         {
@@ -345,7 +345,9 @@ public sealed class RedisClusterCacheService : ICacheService
         }
 
         var db = _cluster.GetDatabase();
-        await db.KeyDeleteAsync(keys);
+        var deletes = GroupKeysBySlot(keys)
+            .Select(group => db.KeyDeleteAsync(group.Select(k => (RedisKey)k).ToArray()));
+        await Task.WhenAll(deletes);
         _logger.LogInformation(
             "Cluster pattern remove: deleted {Count} key(s) matching '{Pattern}'", keys.Length, pattern);
     }
@@ -394,7 +396,8 @@ public sealed class RedisClusterCacheService : ICacheService
 
 /// <summary>
 /// Retrieves multiple cached values by their keys in a single batch operation.
-/// Uses Redis pipelining via StringGetAsync(IEnumerable&lt;RedisKey&gt;) for efficiency.
+/// Issues one batched StringGetAsync (MGET) per hash slot, sent concurrently, because Redis
+/// Cluster rejects multi-key commands whose keys span slots with <c>CROSSSLOT</c>.
 /// </summary>
 /// <typeparam name="T">The type of the cached values.</typeparam>
 /// <param name="keys">Collection of keys to retrieve.</param>
@@ -409,20 +412,24 @@ if (keys == null)
         try
 {
 var db = _cluster.GetDatabase();
+var keyList = keys.ToArray();
 
-// Convert string keys to RedisKey array for batch operation
-var redisKeys = keys.Select(k => (RedisKey)k).ToArray();
-
-// Use StackExchange.Redis batch GET operation for efficiency
-var values = await db.StringGetAsync(redisKeys);
-
-// Build result dictionary preserving key order
-var result = new Dictionary<string, T?>();
-var index = 0;
-foreach (var key in keys)
+// One MGET per slot group, run concurrently; each batch returns values in its own key order.
+var fetches = GroupKeysBySlot(keyList).Select(async group =>
 {
-var value = values[index];
-index++;
+    var batch = group.ToArray();
+    var values = await db.StringGetAsync(batch.Select(k => (RedisKey)k).ToArray());
+    return batch.Select((k, i) => KeyValuePair.Create(k, values[i]));
+});
+var valuesByKey = (await Task.WhenAll(fetches))
+    .SelectMany(batch => batch)
+    .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+
+// Build result dictionary preserving the caller's key order
+var result = new Dictionary<string, T?>();
+foreach (var key in keyList)
+{
+var value = valuesByKey[key];
 
 if (value.HasValue)
 {
@@ -452,6 +459,16 @@ _logger.LogError(ex, "Error in GetManyAsync");
 throw new CacheException("Cluster batch get operation failed", ex);
 }
 }
+
+/// <summary>
+/// Groups the distinct keys by their Redis Cluster hash slot so that each group can be sent
+/// as a single multi-key command. Keys that share a slot (e.g. via a hash tag) land in the
+/// same group.
+/// </summary>
+private IGrouping<int, string>[] GroupKeysBySlot(IEnumerable<string> keys) =>
+    keys.Distinct(StringComparer.Ordinal)
+        .GroupBy(_cluster.GetSlotForKey)
+        .ToArray();
 
 // ── Distributed Locks
 
