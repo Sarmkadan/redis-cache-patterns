@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -34,27 +35,26 @@ public sealed class NegativeCacheService
     }
 
     /// <summary>
-    /// Cache-aside for reference types: checks for the sentinel first (via GetAsync&lt;string&gt;),
-    /// then the typed value, then calls loadFn. Null results are cached as the sentinel with NegativeTtl.
+    /// Cache-aside for reference types: a single read of the raw entry decides between a negative hit
+    /// (sentinel), a positive hit (deserialized to T), or a miss, in which case loadFn is called.
+    /// Null results are cached as the sentinel with NegativeTtl.
     /// </summary>
     public async Task<T?> GetOrLoadWithNegativeCachingAsync<T>(string key, Func<Task<T?>> loadFn, TimeSpan? expiration = null) where T : class
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
         ArgumentNullException.ThrowIfNull(loadFn);
 
-        // Check if the key has a negative sentinel
-        var cachedSentinel = await _cache.GetAsync<string>(key);
-        if (cachedSentinel == NegativeSentinel)
+        // One read: JsonElement accepts any stored JSON, so sentinel and positive entries both parse.
+        var cached = await _cache.GetAsync<JsonElement?>(key);
+        if (IsSentinel(cached))
         {
             Interlocked.Increment(ref _negativeHits);
             return null;
         }
 
-        // Try to get the actual value
-        var cachedValue = await _cache.GetAsync<T>(key);
-        if (cachedValue != null)
+        if (cached is { ValueKind: not JsonValueKind.Null } positive)
         {
-            return cachedValue;
+            return positive.Deserialize<T>();
         }
 
         // Load from source
@@ -75,8 +75,14 @@ public sealed class NegativeCacheService
     /// <summary>True if the key currently holds a negative sentinel.</summary>
     public async Task<bool> IsNegativelyCachedAsync(string key)
     {
-        var value = await _cache.GetAsync<string>(key);
-        return value == NegativeSentinel;
+        var value = await _cache.GetAsync<JsonElement?>(key);
+        return IsSentinel(value);
+    }
+
+    private static bool IsSentinel(JsonElement? value)
+    {
+        return value is { ValueKind: JsonValueKind.String } element
+            && element.GetString() == NegativeSentinel;
     }
 
     /// <summary>Explicitly mark a key as known-missing for NegativeTtl.</summary>
