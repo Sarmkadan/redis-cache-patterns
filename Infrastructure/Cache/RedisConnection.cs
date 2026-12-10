@@ -15,38 +15,67 @@ namespace RedisCachePatterns.Infrastructure.Cache;
 /// </summary>
 public class RedisConnection : IRedisConnection
 {
-    private IConnectionMultiplexer? _connection;
+    private readonly object _connectionLock = new();
+    private readonly Func<ConfigurationOptions, IConnectionMultiplexer> _connectionFactory;
+    private volatile IConnectionMultiplexer? _connection;
     private readonly string _connectionString;
     private readonly ILogger<RedisConnection> _logger;
     private readonly ConfigurationOptions _configOptions;
 
     public RedisConnection(string connectionString, ILogger<RedisConnection> logger)
+        : this(connectionString, logger, options => ConnectionMultiplexer.Connect(options))
+    {
+    }
+
+    /// <summary>
+    /// Initialises the connection with a custom multiplexer factory, used by tests to avoid a real Redis server.
+    /// </summary>
+    internal RedisConnection(
+        string connectionString,
+        ILogger<RedisConnection> logger,
+        Func<ConfigurationOptions, IConnectionMultiplexer> connectionFactory)
     {
         _connectionString = connectionString ?? "localhost:6379";
         _logger = logger;
+        _connectionFactory = connectionFactory;
         _configOptions = ConfigurationOptions.Parse(_connectionString);
         _configOptions.ConnectTimeout = 5000;
         _configOptions.SyncTimeout = 5000;
         _configOptions.AbortOnConnectFail = false;
     }
 
+    /// <remarks>
+    /// The multiplexer is created once, on first use, under a lock. It is never replaced because
+    /// <see cref="IConnectionMultiplexer.IsConnected"/> is false: with <c>AbortOnConnectFail = false</c>
+    /// the multiplexer reconnects on its own, and replacing it would leak the old one's sockets and threads.
+    /// </remarks>
     public IConnectionMultiplexer GetConnection()
     {
-        if (_connection != null && _connection.IsConnected)
+        var existing = _connection;
+        if (existing is not null)
         {
-            return _connection;
+            return existing;
         }
 
-        try
+        lock (_connectionLock)
         {
-            _connection = ConnectionMultiplexer.Connect(_configOptions);
-            _logger.LogInformation("Redis connection established successfully");
-            return _connection;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to establish Redis connection");
-            throw new CacheConnectionException("Unable to connect to Redis", ex);
+            if (_connection is not null)
+            {
+                return _connection;
+            }
+
+            try
+            {
+                var created = _connectionFactory(_configOptions);
+                _connection = created;
+                _logger.LogInformation("Redis connection established successfully");
+                return created;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to establish Redis connection");
+                throw new CacheConnectionException("Unable to connect to Redis", ex);
+            }
         }
     }
 
@@ -78,11 +107,11 @@ public class RedisConnection : IRedisConnection
 
     public async Task DisconnectAsync()
     {
-        if (_connection != null)
+        var connection = Interlocked.Exchange(ref _connection, null);
+        if (connection is not null)
         {
-            await _connection.CloseAsync();
-            _connection?.Dispose();
-            _connection = null;
+            await connection.CloseAsync();
+            connection.Dispose();
             _logger.LogInformation("Redis connection closed");
         }
     }

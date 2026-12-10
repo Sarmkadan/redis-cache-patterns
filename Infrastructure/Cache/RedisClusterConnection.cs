@@ -26,9 +26,10 @@ namespace RedisCachePatterns.Infrastructure.Cache;
 /// </summary>
 public sealed class RedisClusterConnection : IRedisClusterConnection, IAsyncDisposable
 {
-    private IConnectionMultiplexer? _connection;
+    private volatile IConnectionMultiplexer? _connection;
     private readonly Configuration.ClusterConfiguration _config;
     private readonly ILogger<RedisClusterConnection> _logger;
+    private readonly Func<ConfigurationOptions, IConnectionMultiplexer> _connectionFactory;
 
     // Guards the lazy-connect path only; hot-path reads are lock-free.
     private readonly SemaphoreSlim _connectLock = new(1, 1);
@@ -44,9 +45,21 @@ public sealed class RedisClusterConnection : IRedisClusterConnection, IAsyncDisp
     /// The actual TCP connection is established lazily on first use.
     /// </summary>
     public RedisClusterConnection(Configuration.ClusterConfiguration config, ILogger<RedisClusterConnection> logger)
+        : this(config, logger, options => ConnectionMultiplexer.Connect(options))
+    {
+    }
+
+    /// <summary>
+    /// Initialises a new cluster connection with a custom multiplexer factory, used by tests to avoid a real Redis Cluster.
+    /// </summary>
+    internal RedisClusterConnection(
+        Configuration.ClusterConfiguration config,
+        ILogger<RedisClusterConnection> logger,
+        Func<ConfigurationOptions, IConnectionMultiplexer> connectionFactory)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _logger = logger;
+        _connectionFactory = connectionFactory;
     }
 
     // ── IRedisConnection ──────────────────────────────────────────────────────
@@ -54,29 +67,33 @@ public sealed class RedisClusterConnection : IRedisClusterConnection, IAsyncDisp
     /// <inheritdoc/>
     /// <remarks>
     /// Uses double-checked locking so that only one thread pays the connection cost
-    /// while subsequent callers return the cached multiplexer lock-free.
+    /// while subsequent callers return the cached multiplexer lock-free. The multiplexer is
+    /// never replaced because <see cref="IConnectionMultiplexer.IsConnected"/> is false: it
+    /// reconnects on its own, and replacing it would leak the old one's sockets and threads.
     /// </remarks>
     public IConnectionMultiplexer GetConnection()
     {
-        if (_connection is { IsConnected: true })
+        var existing = _connection;
+        if (existing is not null)
         {
-            return _connection;
+            return existing;
         }
 
         _connectLock.Wait();
         try
         {
-            if (_connection is { IsConnected: true })
+            if (_connection is not null)
             {
                 return _connection;
             }
 
-            _connection = ConnectionMultiplexer.Connect(BuildOptions());
+            var created = _connectionFactory(BuildOptions());
+            _connection = created;
             _logger.LogInformation(
                 "Redis Cluster connection established to {SeedCount} seed node(s): {Seeds}",
                 _config.Endpoints.Length,
                 string.Join(", ", _config.Endpoints));
-            return _connection;
+            return created;
         }
         catch (Exception ex)
         {
@@ -130,11 +147,11 @@ public sealed class RedisClusterConnection : IRedisClusterConnection, IAsyncDisp
     /// <inheritdoc/>
     public async Task DisconnectAsync()
     {
-        if (_connection is not null)
+        var connection = Interlocked.Exchange(ref _connection, null);
+        if (connection is not null)
         {
-            await _connection.CloseAsync();
-            _connection.Dispose();
-            _connection = null;
+            await connection.CloseAsync();
+            connection.Dispose();
             _logger.LogInformation("Redis Cluster connection closed");
         }
     }
