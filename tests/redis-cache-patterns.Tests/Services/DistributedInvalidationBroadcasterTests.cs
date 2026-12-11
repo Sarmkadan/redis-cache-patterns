@@ -469,4 +469,204 @@ public class DistributedInvalidationBroadcasterTests
             It.Is<Func<It.IsAnyType, Exception, string>>((v, t) => true)!),
             Times.Once);
     }
+
+    /// <summary>
+    /// A broadcaster subscribed through a mocked <see cref="ISubscriber"/>, with the pub/sub callback captured.
+    /// </summary>
+    private sealed record SubscribedBroadcaster(
+        DistributedInvalidationBroadcaster Sut,
+        Mock<IConnectionMultiplexer> Multiplexer,
+        Mock<ISubscriber> Subscriber,
+        Action<RedisChannel, RedisValue> Handler);
+
+    /// <summary>
+    /// Builds a broadcaster, calls <see cref="DistributedInvalidationBroadcaster.SubscribeAsync"/>, and returns the
+    /// callback the broadcaster registered with <see cref="ISubscriber.SubscribeAsync(RedisChannel, Action{RedisChannel, RedisValue}, CommandFlags)"/>.
+    /// </summary>
+    private async Task<SubscribedBroadcaster> CreateSubscribedBroadcasterAsync()
+    {
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        var subscriber = new Mock<ISubscriber>();
+        Action<RedisChannel, RedisValue>? handler = null;
+
+        subscriber.Setup(s => s.SubscribeAsync(
+                It.IsAny<RedisChannel>(),
+                It.IsAny<Action<RedisChannel, RedisValue>>(),
+                It.IsAny<CommandFlags>()))
+            .Callback<RedisChannel, Action<RedisChannel, RedisValue>, CommandFlags>((_, h, _) => handler = h)
+            .Returns(Task.CompletedTask);
+        multiplexer.Setup(m => m.GetSubscriber(It.IsAny<object>())).Returns(subscriber.Object);
+
+        var redisConnection = new Mock<IRedisConnection>();
+        redisConnection.Setup(c => c.GetConnection()).Returns(multiplexer.Object);
+
+        var sut = new DistributedInvalidationBroadcaster(
+            redisConnection.Object,
+            _mockCacheService.Object,
+            _mockLogger.Object,
+            _options,
+            _mockStreamService.Object);
+
+        await sut.SubscribeAsync();
+
+        return new SubscribedBroadcaster(
+            sut,
+            multiplexer,
+            subscriber,
+            handler ?? throw new InvalidOperationException("Subscriber callback was not registered."));
+    }
+
+    /// <summary>
+    /// Serializes the same wire envelope the broadcaster publishes: <c>{ "Event": ..., "OriginNodeId": ..., "Generation": ... }</c>.
+    /// </summary>
+    private static string CreateEnvelope(CacheInvalidationEvent evt, string originNodeId, long generation) =>
+        JsonSerializer.Serialize(new { Event = evt, OriginNodeId = originNodeId, Generation = generation });
+
+    /// <summary>
+    /// Verifies that an oversized pub/sub payload is rejected before deserialization and never reaches the cache.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_OversizedPayload_RejectedWithoutTouchingCache()
+    {
+        // Arrange
+        var (_, _, _, handler) = await CreateSubscribedBroadcasterAsync();
+        var oversized = new string('a', 64 * 1024 + 1);
+
+        // Act
+        handler(RedisChannel.Literal(_options.PubSubChannel), oversized);
+
+        // Assert
+        _mockCacheService.Invocations.Should().BeEmpty();
+        _mockLogger.Verify(l => l.Log(
+            LogLevel.Error,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((v, t) => v.ToString()!.Contains("message rejected")),
+            It.IsAny<InvalidOperationException>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that malformed JSON escapes neither the async void handler nor the cache, and is logged.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_MalformedJson_LogsErrorWithoutThrowing()
+    {
+        // Arrange
+        var (_, _, _, handler) = await CreateSubscribedBroadcasterAsync();
+
+        // Act
+        var act = () => handler(RedisChannel.Literal(_options.PubSubChannel), "{ not valid json");
+
+        // Assert
+        act.Should().NotThrow();
+        _mockCacheService.Invocations.Should().BeEmpty();
+        _mockLogger.Verify(l => l.Log(
+            LogLevel.Error,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((v, t) => v.ToString()!.Contains("Error processing invalidation message")),
+            It.IsAny<JsonException>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that a message published by this same instance is ignored, so the node does not invalidate its own writes twice.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_OwnInstanceMessage_IsIgnored()
+    {
+        // Arrange
+        var (sut, _, subscriber, handler) = await CreateSubscribedBroadcasterAsync();
+
+        string? published = null;
+        subscriber.Setup(s => s.PublishAsync(
+                It.IsAny<RedisChannel>(),
+                It.IsAny<RedisValue>(),
+                It.IsAny<CommandFlags>()))
+            .Callback<RedisChannel, RedisValue, CommandFlags>((_, message, _) => published = message.ToString())
+            .ReturnsAsync(1L);
+
+        // Capture the envelope this instance publishes, so it carries this instance's real OriginNodeId.
+        await sut.BroadcastAsync("product:1", InvalidationReason.DataUpdate, "test-service");
+        published.Should().NotBeNullOrWhiteSpace();
+        _mockCacheService.Invocations.Clear();
+
+        // Act
+        handler(RedisChannel.Literal(_options.PubSubChannel), published!);
+
+        // Assert
+        _mockCacheService.Verify(c => c.RemoveAsync(It.IsAny<string>()), Times.Never);
+        _mockCacheService.Verify(c => c.RemoveByPatternAsync(It.IsAny<string>()), Times.Never);
+        _mockCacheService.Verify(c => c.FlushAsync(), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that a message from an older generation than the current one is skipped after the local cache is flushed.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_OlderGeneration_FlushesCacheAndSkipsMessage()
+    {
+        // Arrange
+        var (_, multiplexer, _, handler) = await CreateSubscribedBroadcasterAsync();
+
+        // A reconnect bumps the local generation from 0 to 1.
+        multiplexer.Raise(
+            m => m.ConnectionRestored += null,
+            new ConnectionFailedEventArgs(
+                multiplexer.Object,
+                null!,
+                ConnectionType.Interactive,
+                ConnectionFailureType.None,
+                null!,
+                null!));
+        _mockCacheService.Invocations.Clear();
+
+        var evt = new CacheInvalidationEvent { CacheKey = "product:1", Source = "test-service" };
+        var stale = CreateEnvelope(evt, "other-node", generation: 0);
+
+        // Act
+        handler(RedisChannel.Literal(_options.PubSubChannel), stale);
+
+        // Assert
+        _mockCacheService.Verify(c => c.FlushAsync(), Times.Once);
+        _mockCacheService.Verify(c => c.RemoveAsync(It.IsAny<string>()), Times.Never);
+        _mockCacheService.Verify(c => c.RemoveByPatternAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that a pattern invalidation from another node is applied via RemoveByPatternAsync.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_KeyPatternMessage_CallsRemoveByPatternAsync()
+    {
+        // Arrange
+        var (_, _, _, handler) = await CreateSubscribedBroadcasterAsync();
+        var evt = new CacheInvalidationEvent { KeyPattern = "product:*", Source = "test-service" };
+
+        // Act
+        handler(RedisChannel.Literal(_options.PubSubChannel), CreateEnvelope(evt, "other-node", generation: 0));
+
+        // Assert
+        _mockCacheService.Verify(c => c.RemoveByPatternAsync("product:*"), Times.Once);
+        _mockCacheService.Verify(c => c.RemoveAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that an exact-key invalidation from another node is applied via RemoveAsync.
+    /// </summary>
+    [Fact]
+    public async Task OnMessageReceived_CacheKeyMessage_CallsRemoveAsync()
+    {
+        // Arrange
+        var (_, _, _, handler) = await CreateSubscribedBroadcasterAsync();
+        var evt = new CacheInvalidationEvent { CacheKey = "product:123", Source = "test-service" };
+
+        // Act
+        handler(RedisChannel.Literal(_options.PubSubChannel), CreateEnvelope(evt, "other-node", generation: 0));
+
+        // Assert
+        _mockCacheService.Verify(c => c.RemoveAsync("product:123"), Times.Once);
+        _mockCacheService.Verify(c => c.RemoveByPatternAsync(It.IsAny<string>()), Times.Never);
+    }
 }
